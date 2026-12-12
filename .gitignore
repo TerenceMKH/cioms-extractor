@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+.venv_build/
+.pytest_cache/
+build/
+dist/
+*.egg-info/
+*.xlsx
+smoke_in/
+smoke_out.xlsx
+.DS_Store
+Thumbs.db
