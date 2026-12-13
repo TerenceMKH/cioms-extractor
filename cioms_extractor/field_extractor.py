@@ -105,6 +105,23 @@ def _extract_native_tokens(page: pymupdf.Page) -> tuple[list[TextToken], bool]:
     except Exception:
         pass
 
+    # Add non-empty FreeText / Stamp annotations (e.g., numbers stamped in Adobe Acrobat)
+    try:
+        for annot in page.annots() or []:
+            info = annot.info or {}
+            content = (info.get("content") or "").strip()
+            if content:
+                r = annot.rect
+                tokens.append(
+                    TextToken(
+                        text=content,
+                        bbox=(float(r.x0), float(r.y0), float(r.x1), float(r.y1)),
+                        source="text",
+                    )
+                )
+    except Exception:
+        pass
+
     return tokens, has_widgets
 
 
@@ -741,12 +758,19 @@ def extract_cioms_fields(
     # --- 4. Field 25a: REPORT TYPE ---
     if boxes["25a"] is not None:
         t_25a = _tokens_in_box(tokens, boxes["25a"])
+        right_limit = (
+            anchors.a_right_col[0] - 4.0
+            if (anchors.a_right_col is not None and anchors.a_right_col[0] > boxes["25a"][0] + 45.0)
+            else min(page_w - 6.0, boxes["25a"][2] + 55.0)
+        )
         rt = detect_report_type(
             page=page,
             cell_bbox=boxes["25a"],
             cell_tokens=t_25a,
             rotate_deg=rotate_deg,
             ocr_engine=ocr_engine,
+            all_tokens=tokens,
+            right_limit=right_limit,
         )
         result.report_type = rt.value
         if rt.needs_review or not rt.value:

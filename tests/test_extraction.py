@@ -299,3 +299,147 @@ def test_batch_excel_export_and_cli(tmp_path: Path) -> None:
     assert ws2.max_row == 3
     names_s2 = [ws2.cell(r, 1).value for r in range(2, ws2.max_row + 1)]
     assert names_s2 == ["b_missing.pdf", "c_invoice.pdf"]
+
+
+@pytest.mark.parametrize(
+    "raw_num,expected",
+    [
+        ("# 5", "Follow-up 5"),
+        ("[8]", "Follow-up 8"),
+        (": No. 4", "Follow-up 4"),
+        ("/ 9", "Follow-up 9"),
+        ("2nd", "Follow-up 2"),
+        ("(No. 11)", "Follow-up 11"),
+        ("03", "Follow-up 3"),
+    ],
+)
+def test_followup_number_format_variants(tmp_path: Path, raw_num: str, expected: str) -> None:
+    pdf = make_standard_pdf(
+        tmp_path / f"fu_fmt_{expected.replace(' ', '_')}.pdf",
+        mfr_ctrl="US-FMT-2026-001",
+        date_received="10-Jan-2026",
+        date_of_report="12-Jan-2026",
+        initial_box="empty",
+        followup_box="x",
+        followup_num=raw_num,
+        checkbox_mode="bracket_text",
+    )
+    res = process_single_pdf(pdf)
+    assert res.status == ExtractionStatus.OK, res.reasons
+    assert res.report_type == expected
+
+
+def test_followup_number_in_adjacent_subbox_and_below_and_annotation(tmp_path: Path) -> None:
+    import pymupdf
+
+    # 1. Follow-up number placed in a separate mini-box divided from 25a by a vertical line (x=302..320)
+    base1 = make_standard_pdf(
+        tmp_path / "fu_subbox_base.pdf",
+        mfr_ctrl="US-SUB-2026-006",
+        date_received="14-Apr-2026",
+        date_of_report="15-Apr-2026",
+        initial_box="empty",
+        followup_box="x",
+        followup_num="",
+    )
+    doc1 = pymupdf.open(str(base1))
+    p1 = doc1[0]
+    h = p1.rect.height
+    # Draw a vertical divider at x=302 inside 25a so vector-grid snap ends 25a at x=302,
+    # leaving the follow-up number "6" in an adjacent sub-box [302..320] (left of Reporter at x=328)
+    p1.draw_line((302, h - 110), (302, h - 70), width=0.8)
+    p1.insert_text((308, h - 81), "6", fontsize=9)
+    out1 = tmp_path / "fu_subbox.pdf"
+    doc1.save(str(out1))
+    doc1.close()
+
+    r1 = process_single_pdf(out1)
+    assert r1.status == ExtractionStatus.OK, r1.reasons
+    assert r1.report_type == "Follow-up 6"
+
+    # 2. Follow-up number placed on the line directly below FOLLOWUP inside 25a cell
+    base2 = make_standard_pdf(
+        tmp_path / "fu_below_base.pdf",
+        mfr_ctrl="US-BEL-2026-007",
+        date_received="14-Apr-2026",
+        date_of_report="15-Apr-2026",
+        initial_box="empty",
+        followup_box="x",
+        followup_num="",
+    )
+    doc2 = pymupdf.open(str(base2))
+    p2 = doc2[0]
+    p2.insert_text((275, h - 72), "7", fontsize=8.5)
+    out2 = tmp_path / "fu_below.pdf"
+    doc2.save(str(out2))
+    doc2.close()
+
+    r2 = process_single_pdf(out2)
+    assert r2.status == ExtractionStatus.OK, r2.reasons
+    assert r2.report_type == "Follow-up 7"
+
+    # 3. Follow-up number stamped as a PDF FreeText annotation next to FOLLOWUP
+    base3 = make_standard_pdf(
+        tmp_path / "fu_annot_base.pdf",
+        mfr_ctrl="US-ANN-2026-008",
+        date_received="14-Apr-2026",
+        date_of_report="15-Apr-2026",
+        initial_box="empty",
+        followup_box="x",
+        followup_num="",
+    )
+    doc3 = pymupdf.open(str(base3))
+    p3 = doc3[0]
+    p3.add_freetext_annot(pymupdf.Rect(302, h - 92, 319, h - 77), "9", fontsize=9)
+    out3 = tmp_path / "fu_annot.pdf"
+    doc3.save(str(out3))
+    doc3.close()
+
+    r3 = process_single_pdf(out3)
+    assert r3.status == ExtractionStatus.OK, r3.reasons
+    assert r3.report_type == "Follow-up 9"
+
+
+def test_followup_number_inside_checkbox_left_of_followup(tmp_path: Path) -> None:
+    import pymupdf
+
+    base = make_standard_pdf(
+        tmp_path / "fu_leftnum_base.pdf",
+        mfr_ctrl="US-LEFT-2026-003",
+        date_received="14-Apr-2026",
+        date_of_report="15-Apr-2026",
+        initial_box="empty",
+        followup_box="empty",
+        followup_num="",
+    )
+    doc = pymupdf.open(str(base))
+    p = doc[0]
+    h = p.rect.height
+    # Place "3" right inside the FOLLOWUP checkbox (at x=248..256, y=h-89..h-81)
+    p.insert_text((250, h - 82), "3", fontsize=7.5)
+    out = tmp_path / "fu_leftnum.pdf"
+    doc.save(str(out))
+    doc.close()
+
+    res = process_single_pdf(out)
+    assert res.status == ExtractionStatus.OK, res.reasons
+    assert res.report_type == "Follow-up 3"
+
+
+def test_scanned_pdf_isolated_single_digit_followup_number(tmp_path: Path) -> None:
+    # Single digit "1" spaced slightly away from FOLLOWUP on a 100% scanned PDF
+    pdf = make_scanned_pdf(
+        tmp_path / "case_scanned_single_digit_1.pdf",
+        mfr_ctrl="HK-OCR1-2026-101",
+        date_received="05-Dec-2026",
+        date_of_report="06-Dec-2026",
+        initial_box="empty",
+        followup_box="x",
+        followup_num="   1",
+        dpi=200,
+    )
+    res = process_single_pdf(pdf, allow_ocr=True)
+    assert res.status == ExtractionStatus.OK, res.reasons
+    assert res.method == "OCR"
+    assert res.report_type == "Follow-up 1"
+

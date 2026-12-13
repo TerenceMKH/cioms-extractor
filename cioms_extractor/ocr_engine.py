@@ -151,6 +151,99 @@ class OfflineOCREngine:
         dark_ratio = float(np.mean(gray < dark_threshold))
         return dark_ratio >= min_dark_ratio
 
+    def ocr_small_roi(
+        self,
+        page: pymupdf.Page,
+        bbox: BBox,
+        dpi: int = 300,
+        rotate_deg: int = 0,
+    ) -> list[str]:
+        """Run high-accuracy OCR on a small ROI (e.g., an isolated 1-3 digit follow-up number).
+
+        Upscales and adds generous white padding so PP-OCRv4 detects isolated single characters,
+        falling back to recognition-only mode on the tight ink crop if detection skips a tiny digit.
+        """
+        x0, y0, x1, y1 = bbox
+        if x1 - x0 < 4.0 or y1 - y0 < 4.0:
+            return []
+
+        if rotate_deg != 0:
+            full_img, sx, sy, ox, oy = self.render_page_rgb(
+                page, dpi=dpi, clip=None, rotate_deg=rotate_deg
+            )
+            px0 = max(0, int((x0 - ox) * sx))
+            px1 = min(full_img.shape[1], int((x1 - ox) * sx))
+            py0 = max(0, int((y0 - oy) * sy))
+            py1 = min(full_img.shape[0], int((y1 - oy) * sy))
+            if px1 - px0 < 6 or py1 - py0 < 6:
+                return []
+            img = full_img[py0:py1, px0:px1].copy()
+        else:
+            img, _, _, _, _ = self.render_page_rgb(page, dpi=dpi, clip=bbox)
+
+        if img.size == 0 or img.shape[0] < 6 or img.shape[1] < 6:
+            return []
+
+        # Trim 3px on each side to drop any touching cell border, then verify dark ink exists
+        if img.shape[0] > 12 and img.shape[1] > 12:
+            img = img[3:-3, 3:-3]
+        gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+        dark_mask = gray < 195
+        if float(np.mean(dark_mask)) < 0.008:
+            return []
+
+        # Remove thin horizontal/vertical table border lines or underlines inside the crop
+        clean_img = img.copy()
+        row_ratios = np.mean(dark_mask, axis=1)
+        col_ratios = np.mean(dark_mask, axis=0)
+        for r_idx in np.where(row_ratios > 0.60)[0]:
+            clean_img[max(0, r_idx - 1) : r_idx + 2, :] = 255
+        for c_idx in np.where(col_ratios > 0.60)[0]:
+            clean_img[:, max(0, c_idx - 1) : c_idx + 2] = 255
+
+        # Re-check remaining dark ink after removing border lines
+        clean_gray = cv2.cvtColor(clean_img, cv2.COLOR_RGB2GRAY)
+        ys, xs = np.where(clean_gray < 195)
+        if len(xs) < 10:
+            return []
+
+        ink_w = int(xs.max() - xs.min() + 1)
+        ink_h = int(ys.max() - ys.min() + 1)
+        # Reject pure thin vertical/horizontal border remnants
+        if ink_w < 3 or ink_h < 6 or (ink_h / float(ink_w) > 6.5 and ink_w <= 4):
+            return []
+
+        # Upscale 2x + add generous white padding for crisp PP-OCR detection
+        upscaled = cv2.resize(clean_img, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        padded = cv2.copyMakeBorder(
+            upscaled, 28, 28, 28, 28, cv2.BORDER_CONSTANT, value=(255, 255, 255)
+        )
+        raw = self.ocr_image(padded)
+        texts = [t for (_, t, score) in raw if score >= 0.55]
+        if texts:
+            return texts
+
+        # Fallback: tight crop around dark ink pixels + recognition-only mode (use_det=False)
+        iy0, iy1 = max(0, int(ys.min()) - 3), min(clean_img.shape[0], int(ys.max()) + 4)
+        ix0, ix1 = max(0, int(xs.min()) - 3), min(clean_img.shape[1], int(xs.max()) + 4)
+        tight = clean_img[iy0:iy1, ix0:ix1]
+        if tight.size == 0 or tight.shape[0] < 6 or tight.shape[1] < 4:
+            return []
+        tight_up = cv2.resize(tight, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        tight_pad = cv2.copyMakeBorder(
+            tight_up, 10, 10, 14, 14, cv2.BORDER_CONSTANT, value=(255, 255, 255)
+        )
+        engine = self._ensure_loaded()
+        bgr = cv2.cvtColor(tight_pad, cv2.COLOR_RGB2BGR)
+        rec_res, _ = engine(bgr, use_det=False, use_cls=False, use_rec=True)
+        if rec_res:
+            out_texts: list[str] = []
+            for item in rec_res:
+                if len(item) >= 2 and float(item[1]) >= 0.72 and str(item[0]).strip():
+                    out_texts.append(str(item[0]).strip())
+            return out_texts
+        return []
+
 
 _SHARED_OCR: Optional[OfflineOCREngine] = None
 
